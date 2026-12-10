@@ -58,6 +58,10 @@ def handler(req: httpx.Request):
         return httpx.Response(200, json={"meta": {"status": 200}, "data": [{"id": "e1", "category": "authentication_logs", "eventInfo": "login", "auditType": "x"}], "fail": []})
     if p == "/api/gateway/get-held-release-logs":
         return httpx.Response(200, json={"meta": {"status": 200}, "data": [{"heldReleaseLogs": [{"id": "r1", "status": "released"}]}], "fail": []})
+    if p in S.POLICY_READ_PATHS:
+        if state.get("policy403"):
+            return httpx.Response(403, json={"fail": [{"code": "app_forbidden", "message": "Forbidden to perform the requested operation."}]})
+        return httpx.Response(200, json={"meta": {"status": 200}, "data": [{"id": "p1", "policy": {"description": "x", "enabled": True}}], "fail": []})
     if p == "/identity/whoami":
         return httpx.Response(200, json={"user": "u", "apiKey": "LEAKME", "client_secret": "LEAK2"})
     return httpx.Response(404, json={"fail": [{"errors": [{"code": "not_found", "message": "nf"}]}]})
@@ -92,7 +96,7 @@ def test_tools_list():
     async def go():
         async with Client(S.mcp) as c: return sorted(t.name for t in await c.list_tools())
     assert asyncio.run(go()) == sorted(["search_messages", "list_held_messages", "get_message", "list_url_events",
-                                        "list_audit_events", "debug_config", "mimecast_get"])
+                                        "list_audit_events", "debug_config", "mimecast_get", "mimecast_policy_read"])
 
 
 def test_token_form_and_cache():
@@ -205,3 +209,58 @@ def test_search_requires_filter_and_fit_drops_rows():
 
 def test_default_name_and_label():
     d = data(call("debug_config")); assert d["server"] == "Mimecast MCP Read" and d["tenant_label"] is None
+
+
+NEW_POLICY = ["/api/policy/blockedsenders/get-policy", "/api/policy/antispoofing-bypass/get-policy",
+              "/api/policy/webwhiteurl/get-policy-with-targets", "/api/ttp/url/get-all-managed-urls", "/api/ttp/impersonation/get-logs"]
+WRITE_POLICY = ["/api/policy/blockedsenders/create-policy", "/api/policy/blockedsenders/update-policy",
+                "/api/policy/blockedsenders/delete-policy", "/api/policy/antispoofing-bypass/create-policy",
+                "/api/policy/antispoofing-bypass/update-policy", "/api/policy/antispoofing-bypass/delete-policy",
+                "/api/policy/webwhiteurl/update-policy-with-targets", "/api/policy/webwhiteurl/create-policy-with-targets",
+                "/api/policy/webwhiteurl/delete-policy-with-targets", "/api/ttp/url/create-managed-url",
+                "/api/ttp/url/delete-managed-url", "/api/managedsender/permit-or-block-sender", "/api/gateway/hold-release",
+                "/api/gateway/hold-reject"]
+
+
+def test_new_policy_paths_allowed():
+    for p in NEW_POLICY:
+        assert p in S.POST_READ_ALLOWLIST
+        r = call("mimecast_policy_read", {"path": p}); assert not r.is_error, p
+        assert data(r)["items"] == 1
+    assert all(c.method == "POST" for c in calls if c.url.path in NEW_POLICY)
+
+
+def test_policy_403_is_clear_error():
+    state["policy403"] = True
+    r = call("mimecast_policy_read", {"path": NEW_POLICY[0]}); assert r.is_error and "app_forbidden" in r.content[0].text
+
+
+def test_write_policy_paths_refused_everywhere():
+    for p in WRITE_POLICY:
+        assert p not in S.POST_READ_ALLOWLIST
+        with pytest.raises(S.MimecastError):
+            asyncio.run(S._mc_request("POST", p, body={"data": []}))
+        with pytest.raises(S.MimecastError):
+            asyncio.run(S._mc_request("GET", p))
+        assert call("mimecast_policy_read", {"path": p}).is_error
+        assert call("mimecast_get", {"path": p}).is_error
+    assert not calls  # refused before any network call (no token request either)
+
+
+def test_get_policy_block_still_holds():
+    for p in NEW_POLICY[:3] + ["/policy-management/cloud-gateway/v1/blocked-senders/policies"]:
+        r = call("mimecast_get", {"path": p}); assert r.is_error and "blocklist" in r.content[0].text
+    assert not calls
+
+
+def test_policy_read_body_validation():
+    for b in ({"data": "x"}, {"evil": 1}, {"data": [1]}, {"data": [{}] * 11}, {"data": [{"x": "y" * 5000}]}):
+        assert call("mimecast_policy_read", {"path": NEW_POLICY[0], "body": b}).is_error
+    assert not calls
+
+
+def test_debug_config_lists_full_whitelist():
+    d = data(call("debug_config"))
+    for p in NEW_POLICY + ["/api/message-finder/search", "/api/gateway/get-rejections"]:
+        assert p in d["methods"]["POST"]
+    assert len(d["methods"]["POST"]) == 14

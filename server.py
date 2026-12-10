@@ -47,6 +47,16 @@ POST_READ_ALLOWLIST = frozenset({
     "/api/gateway/get-held-release-logs",    # Audit Events: held release/reject log (read)
     "/api/gateway/get-rejections",           # Audit Events: rejection log (read)
 })
+# Read-only policy-definition / config reads (exact paths, confirmed in the Mimecast API 2.0 specs). Reachable only via
+# mimecast_policy_read. The matching create/update/delete paths are NOT listed and stay refused.
+POLICY_READ_PATHS = frozenset({
+    "/api/policy/blockedsenders/get-policy",            # Gateway | Policies | Read
+    "/api/policy/antispoofing-bypass/get-policy",       # Gateway | Policies | Read
+    "/api/policy/webwhiteurl/get-policy-with-targets",  # Web Security | Policies | Read
+    "/api/ttp/url/get-all-managed-urls",                # URL Protection | Read
+    "/api/ttp/impersonation/get-logs",                  # Monitoring | Impersonation Protection | Read
+})
+POST_READ_ALLOWLIST = POST_READ_ALLOWLIST | POLICY_READ_PATHS
 # Words that indicate a write/action endpoint. Applied to every GET path (the POST allowlist is exact-match only).
 # The path is split into words on / - _ . and camelCase; a word matching (or starting with) one of these is refused.
 _BLOCK_WORDS = ("release", "reject", "permit", "block", "polic", "create", "update", "delete", "remove", "send",
@@ -192,8 +202,15 @@ def _fail_text(j: Any) -> str:
     msgs = []
     if isinstance(j, dict):
         for f in (j.get("fail") or []):
+            if not isinstance(f, dict):
+                continue
             for e in (f.get("errors") or []):
                 msgs.append(f"{e.get('code')}: {e.get('message')}")
+            if f.get("code") or f.get("message"):
+                msgs.append(f"{f.get('code')}: {f.get('message')}")
+            if f.get("code") == "app_forbidden":
+                msgs.append("hint: the Mimecast API application lacks the product/permission for this endpoint "
+                            "(e.g. Gateway | Policies | Read); no whitelist refusal")
         for k in ("error_description", "error", "message", "detail", "title"):
             if j.get(k) and isinstance(j.get(k), str):
                 msgs.append(j[k])
@@ -609,7 +626,8 @@ async def debug_config() -> dict:
             "token_endpoint": TOKEN_PATH, "client_id_set": bool(MC_CLIENT_ID), "client_secret_set": bool(MC_CLIENT_SECRET),
             "mcp_bearer_set": bool(MCP_API_KEY), "token_cached": bool(_token["value"] and time.time() < _token["exp"]),
             "methods": {"GET": "any path passing validation and the write-word blocklist",
-                        "POST": sorted(POST_READ_ALLOWLIST)},
+                        "POST": sorted(POST_READ_ALLOWLIST),
+                        "POST_policy_read_subset (mimecast_policy_read)": sorted(POLICY_READ_PATHS)},
             "page_size": PAGE_SIZE, "max_pages": MAX_PAGES, "default_max_chars": DEFAULT_MAX_CHARS, "hard_max_chars": HARD_MAX_CHARS}
 
 
@@ -632,4 +650,37 @@ async def mimecast_get(path: str, query: Optional[dict[str, Any]] = None, max_ch
                 q.append((k, "true" if x is True else "false" if x is False else str(x)))
         j = await _mc_request("GET", p, params=q or None)
         return _cap({"path": p, "response": redact(j)}, max_chars)
+    return await _guard(go())
+
+
+def _validate_policy_body(body: Any) -> dict:
+    """Body must be a small JSON object with only 'data' (list of flat objects) and optional 'meta'."""
+    if body is None:
+        return {"data": []}
+    if not isinstance(body, dict) or not set(body) <= {"data", "meta"}:
+        raise MimecastError("body must be an object with only 'data' (list) and optional 'meta'")
+    data = body.get("data", [])
+    if not isinstance(data, list) or len(data) > 10 or not all(isinstance(x, dict) for x in data):
+        raise MimecastError("body.data must be a list of up to 10 objects")
+    if len(json.dumps(body)) > 4000:
+        raise MimecastError("body too large (max 4000 chars)")
+    return body
+
+
+@mcp.tool()
+async def mimecast_policy_read(path: str, body: Optional[dict[str, Any]] = None, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
+    """Read-only POST to an allowlisted Mimecast policy/config read endpoint. Allowed paths ONLY:
+    /api/policy/blockedsenders/get-policy, /api/policy/antispoofing-bypass/get-policy,
+    /api/policy/webwhiteurl/get-policy-with-targets, /api/ttp/url/get-all-managed-urls, /api/ttp/impersonation/get-logs.
+    body defaults to {"data": []} (all definitions); pass {"data": [{"id": "<policy id>"}]} for one. For impersonation
+    logs pass {"data": [{"from": "<RFC3339>", "to": "<RFC3339>"}]}. create/update/delete paths are always refused.
+    A 403 'app_forbidden' means the Mimecast API app lacks the product/permission (e.g. Gateway | Policies | Read)."""
+    async def go():
+        p = validate_path(path)
+        if p not in POLICY_READ_PATHS:
+            raise MimecastError(f"POST {p} refused: not in the policy read whitelist {sorted(POLICY_READ_PATHS)}")
+        b = _validate_policy_body(body)
+        j = await _mc_request("POST", p, body=b)
+        d = j.get("data") or []
+        return _cap({"path": p, "items": len(d), "meta": redact(j.get("meta")), "data": redact(d)}, max_chars)
     return await _guard(go())
