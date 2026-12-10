@@ -32,6 +32,8 @@ MC_BASE = os.environ.get("MIMECAST_BASE_URL", "https://api.services.mimecast.com
 MC_CLIENT_ID = os.environ.get("MIMECAST_CLIENT_ID", "").strip()
 MC_CLIENT_SECRET = os.environ.get("MIMECAST_CLIENT_SECRET", "").strip()
 MCP_API_KEY = os.environ.get("MCP_API_KEY", "").strip()
+SERVER_NAME = os.environ.get("MIMECAST_SERVER_NAME", "Mimecast MCP Read").strip() or "Mimecast MCP Read"
+TENANT_LABEL = os.environ.get("MIMECAST_TENANT_LABEL", "").strip() or None   # e.g. "Carico"; display only
 
 TOKEN_PATH = "/oauth/token"
 POST_READ_ALLOWLIST = frozenset({
@@ -76,7 +78,7 @@ HARD_MAX_CHARS = 120000
 log = logging.getLogger("mimecast-mcp-read")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-mcp = FastMCP("Mimecast MCP Read")
+mcp = FastMCP(SERVER_NAME)
 
 _transport: Optional[httpx.AsyncBaseTransport] = None   # unit-test hook
 _sleep = asyncio.sleep
@@ -603,7 +605,7 @@ async def list_audit_events(from_date: Optional[str] = None, to_date: Optional[s
 async def debug_config() -> dict:
     """Server configuration without secrets: API base URL, and whether the client ID, client secret and MCP Bearer are
     set (booleans only), plus the method policy."""
-    return {"server": "Mimecast MCP Read", "version": VERSION, "api": "Mimecast API 2.0", "base_url": MC_BASE,
+    return {"server": SERVER_NAME, "tenant_label": TENANT_LABEL, "version": VERSION, "api": "Mimecast API 2.0", "base_url": MC_BASE,
             "token_endpoint": TOKEN_PATH, "client_id_set": bool(MC_CLIENT_ID), "client_secret_set": bool(MC_CLIENT_SECRET),
             "mcp_bearer_set": bool(MCP_API_KEY), "token_cached": bool(_token["value"] and time.time() < _token["exp"]),
             "methods": {"GET": "any path passing validation and the write-word blocklist",

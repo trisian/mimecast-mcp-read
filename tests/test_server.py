@@ -201,3 +201,7 @@ def test_search_requires_filter_and_fit_drops_rows():
     rows = [{"i": i, "pad": "z" * 200} for i in range(500)]
     out = S._fit({"returned": 500, "rows": rows}, "rows", 5000)
     assert len(json.dumps(out)) <= 5000 and out["size_truncated"]["rows_dropped"] > 0 and out["returned"] == len(out["rows"])
+
+
+def test_default_name_and_label():
+    d = data(call("debug_config")); assert d["server"] == "Mimecast MCP Read" and d["tenant_label"] is None
